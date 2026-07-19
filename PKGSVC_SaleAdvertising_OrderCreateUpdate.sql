@@ -1,0 +1,555 @@
+-- =============================================================================
+-- PRCSVC_ORDERCREATE_SP / PRCSVC_ORDERUPDATE_SP
+-- Paquete: PORTAECOSIS.PKGSVC_SALEADVERTISING_PKG
+-- Servicio: MSSvcOrdMngOrderECM (POST/PATCH /serviceOrder)
+--
+-- Estructura de tablas verificada contra capturas reales (ORDER_TB.png,
+-- ORDERDETAIL_TB.png, ORDERTRANSATION_TB.png):
+--   - TBSVC_ORDER.ID_ORDEN e TBSVC_ORDERDETAIL.ID_DETALLE_ORDEN e
+--     TBSVC_ORDERTRANSACTION.ID_TRANSACCION son autogenerados por secuencia
+--     (ISEQ$$_80676 / ISEQ$$_80685 / ISEQ$$_80694) -- se insertan como NULL
+--     y se recuperan con RETURNING ... INTO ..., igual que el resto del paquete.
+--   - TBSVC_ORDER.ID_CAMPANA es VARCHAR2(50), no numerico.
+--   - TBSVC_ORDERDETAIL usa NUMERO_SPLIT / TOTAL_SPLITS / ID_VERSION /
+--     ID_DETALLE_ORDEN (no SPLIT_NUMBER/SPLIT_TOTAL/VERSION_ID/ID_ORDER_DETAIL).
+--   - TBSVC_ORDERDETAIL.VERSION_ANTERIOR se dejo de usar: el nombre era
+--     confuso y no aportaba nada (quedaba siempre en 1). La fila vigente de
+--     un slot ID_ORDEN+ID_PRODUCTO+NUMERO_SPLIT es simplemente la de mayor
+--     ID_VERSION; la limpieza de versiones descartadas se hace con DELETE
+--     fisico (ver reglas abajo). El indice UQ_DETALLE_VIGENTE (funcional
+--     sobre DECODE(VERSION_ANTERIOR,1,ID_ORDEN,NULL)/NUMERO_SPLIT, sin
+--     ID_PRODUCTO) se elimino por incompatible con multiples versiones.
+--   - TBSVC_ORDERTRANSACTION SI tiene DIRECCION_IP y METADATOS (no
+--     "METADATA"), pero NO tiene ID_PRODUCTO.
+--
+-- Convencion de firma: igual al resto del paquete (V_XXXIN, C_TMP_OUT,
+-- V_RES_PROC NUMBER 1/0, V_MSG_PROC VARCHAR2), igual que PRCSVC_ORDERREAD_SP.
+-- Cuando no se encuentra el registro, V_MSG_PROC = 'NO EXISTE EL REGISTRO'
+-- (mismo literal que ya usa el paquete) para que el microservicio lo
+-- traduzca a HTTP 404; cualquier otro V_RES_PROC = 0 se traduce a 400 con
+-- el mensaje de V_MSG_PROC.
+--
+-- Reglas de negocio -- PRCSVC_ORDERCREATE_SP:
+--   - ID_CAMPANA determina si la orden ya existe. Si existe, no se
+--     reinserta en TBSVC_ORDER -- solo se procesan ORDER_DETAIL y la
+--     bitacora de TRANSACTION reutilizando el ID_ORDEN encontrado.
+--
+-- Reglas de negocio -- PRCSVC_ORDERUPDATE_SP:
+--   - TBSVC_ORDER: UPDATE con COALESCE (campos no enviados no cambian).
+--     ESTADO es el flag activo/inactivo (1/0, independiente de
+--     ESTADO_ORDEN). Si V_ESTADOIN llega en 0, ademas de ESTADO=0 se
+--     registra INACTIVADO_POR=V_ACTUALIZADO_PORIN y FECHA_INACTIVACION=
+--     SYSTIMESTAMP; si llega NULL, ESTADO no cambia (COALESCE).
+--   - TBSVC_ORDERDETAIL es de solo append (nunca UPDATE de contenido):
+--     * DETALLE_ESTADO = 'PENDIENTE': cada carga es un INSERT nuevo
+--       (ID_VERSION incremental por split). Mientras esta en PENDIENTE
+--       pueden coexistir varias filas -- asi el front arma el historial de
+--       lo cargado.
+--     * Al pasar a 'EN_REVISION': se toma la ultima version de CADA
+--       NUMERO_SPLIT del mismo ID_PRODUCTO (sincronizado por producto), se
+--       les hace UPDATE DETALLE_ESTADO = 'EN_REVISION' + FECHA_ACTUALIZACION,
+--       y se eliminan (DELETE fisico) las demas filas en 'PENDIENTE' de ese
+--       ID_ORDEN + ID_PRODUCTO.
+--     * Desde 'EN_REVISION' pasa a 'APROBADO' (terminal, no se admiten mas
+--       versiones) o 'RECHAZADO' (habilita nueva carga). Esta transicion
+--       tambien actualiza FECHA_ACTUALIZACION.
+--     * Al recibir una nueva carga tras un rechazo: se eliminan (DELETE)
+--       las filas de ese ID_ORDEN + ID_PRODUCTO en 'PENDIENTE' o
+--       'RECHAZADO', y el nuevo INSERT nace en 'PENDIENTE' otra vez.
+--     * El cliente no distingue explicitamente "corrijo contenido" de
+--       "solo cambio de estado": el SP infiere que es carga nueva si el
+--       elemento trae campos de contenido (URL_VIDEO/URL_AUDIO/URL_LOGO/
+--       URL_BANNER/DATOS_FORMULARIO/URLS_OTRAS_IMAGENES); si SOLO trae
+--       DETALLE_ESTADO en ('EN_REVISION','APROBADO','RECHAZADO') sin
+--       contenido, es una transicion de estado pura.
+--     * Fuera de DETALLE_ESTADO/FECHA_ACTUALIZACION, ningun otro campo de
+--       TBSVC_ORDERDETAIL se actualiza jamas -- toda correccion de
+--       contenido es un INSERT de version nueva.
+--   - TBSVC_ORDERTRANSACTION: siempre INSERT (bitacora a nivel de orden,
+--     nunca se actualiza), tanto en CREATE como en UPDATE.
+-- =============================================================================
+
+
+-- =============================================================================
+-- 1) DECLARACIONES A AGREGAR EN LA CABECERA DEL PAQUETE (PACKAGE, no BODY)
+--    Insertar junto a la declaracion existente de PRCSVC_ORDERREAD_SP.
+-- =============================================================================
+
+/*
+Nombre: Declaracion procedimiento almacenado PRCSVC_OrderCreate
+Objetivo: Creacion de ordenes de servicio publicitario (POST /serviceOrder)
+Realizado Por: SQDM
+Fecha: 10/07/2026
+*/
+PROCEDURE PRCSVC_ORDERCREATE_SP (
+    V_ID_CAMPANAIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_CAMPANA%TYPE,
+    V_ID_LEADIN            IN  PORTAECOSIS.TBSVC_ORDER.ID_LEAD%TYPE,
+    V_ID_USUARIOIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_USUARIO%TYPE,
+    V_ID_MEDIOIN           IN  PORTAECOSIS.TBSVC_ORDER.ID_MEDIO%TYPE,
+    V_ID_PAQUETEIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_PAQUETE%TYPE,
+    V_NOMBRE_CAMPANAIN     IN  PORTAECOSIS.TBSVC_ORDER.NOMBRE_CAMPANA%TYPE,
+    V_FECHA_INICIOIN       IN  PORTAECOSIS.TBSVC_ORDER.FECHA_INICIO%TYPE,
+    V_FECHA_FININ          IN  PORTAECOSIS.TBSVC_ORDER.FECHA_FIN%TYPE,
+    V_PRESUPUESTOIN        IN  PORTAECOSIS.TBSVC_ORDER.PRESUPUESTO%TYPE,
+    V_TOTAL_A_PAGARIN      IN  PORTAECOSIS.TBSVC_ORDER.TOTAL_A_PAGAR%TYPE,
+    V_MONEDAIN             IN  PORTAECOSIS.TBSVC_ORDER.MONEDA%TYPE,
+    V_OBSERVACIONESIN      IN  PORTAECOSIS.TBSVC_ORDER.OBSERVACIONES%TYPE,
+    V_CREADO_PORIN        IN  PORTAECOSIS.TBSVC_ORDER.CREADO_POR%TYPE,
+    V_ORDER_DETAIL_JSONIN  IN  CLOB,
+    V_TRANSACTION_JSONIN   IN  CLOB,
+    C_TMP_OUT              OUT CLOB,
+    V_RES_PROC             OUT NUMBER,
+    V_MSG_PROC             OUT VARCHAR2
+);
+
+/*
+Nombre: Declaracion procedimiento almacenado PRCSVC_OrderUpdate
+Objetivo: Actualizacion parcial de ordenes de servicio publicitario (PATCH /serviceOrder/{id})
+Realizado Por: SQDM
+Fecha: 10/07/2026
+*/
+PROCEDURE PRCSVC_ORDERUPDATE_SP (
+    V_ID_ORDENIN           IN  PORTAECOSIS.TBSVC_ORDER.ID_ORDEN%TYPE,
+    V_ID_LEADIN            IN  PORTAECOSIS.TBSVC_ORDER.ID_LEAD%TYPE DEFAULT NULL,
+    V_ID_USUARIOIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_USUARIO%TYPE DEFAULT NULL,
+    V_ID_MEDIOIN           IN  PORTAECOSIS.TBSVC_ORDER.ID_MEDIO%TYPE DEFAULT NULL,
+    V_ID_PAQUETEIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_PAQUETE%TYPE DEFAULT NULL,
+    V_NOMBRE_CAMPANAIN     IN  PORTAECOSIS.TBSVC_ORDER.NOMBRE_CAMPANA%TYPE DEFAULT NULL,
+    V_ESTADO_ORDENIN       IN  PORTAECOSIS.TBSVC_ORDER.ESTADO_ORDEN%TYPE DEFAULT NULL,
+    V_FECHA_INICIOIN       IN  PORTAECOSIS.TBSVC_ORDER.FECHA_INICIO%TYPE DEFAULT NULL,
+    V_FECHA_FININ          IN  PORTAECOSIS.TBSVC_ORDER.FECHA_FIN%TYPE DEFAULT NULL,
+    V_PRESUPUESTOIN        IN  PORTAECOSIS.TBSVC_ORDER.PRESUPUESTO%TYPE DEFAULT NULL,
+    V_TOTAL_A_PAGARIN      IN  PORTAECOSIS.TBSVC_ORDER.TOTAL_A_PAGAR%TYPE DEFAULT NULL,
+    V_MONEDAIN             IN  PORTAECOSIS.TBSVC_ORDER.MONEDA%TYPE DEFAULT NULL,
+    V_RAZON_RECHAZOIN      IN  PORTAECOSIS.TBSVC_ORDER.RAZON_RECHAZO%TYPE DEFAULT NULL,
+    V_OBSERVACIONESIN      IN  PORTAECOSIS.TBSVC_ORDER.OBSERVACIONES%TYPE DEFAULT NULL,
+    V_ACTUALIZADO_PORIN        IN  PORTAECOSIS.TBSVC_ORDER.ACTUALIZADO_POR%TYPE,
+    V_ORDER_DETAIL_JSONIN  IN  CLOB DEFAULT NULL,
+    V_TRANSACTION_JSONIN   IN  CLOB,
+    V_ESTADOIN             IN  PORTAECOSIS.TBSVC_ORDER.ESTADO%TYPE DEFAULT NULL,
+    C_TMP_OUT              OUT CLOB,
+    V_RES_PROC             OUT NUMBER,
+    V_MSG_PROC             OUT VARCHAR2
+);
+
+
+-- =============================================================================
+-- 2) IMPLEMENTACIONES A AGREGAR EN EL CUERPO DEL PAQUETE (PACKAGE BODY)
+--    Insertar junto a la implementacion existente de PRCSVC_ORDERREAD_SP.
+-- =============================================================================
+
+/*
+Nombre: Procedimiento almacenado PRCSVC_OrderCreate
+Objetivo: Creacion de ordenes de servicio publicitario (POST /serviceOrder).
+          ID_CAMPANA determina si la orden ya existe: si existe, no se
+          reinserta -- solo se agregan ORDER_DETAIL y la bitacora.
+Realizado Por: SQDM
+Fecha: 10/07/2026
+*/
+PROCEDURE PRCSVC_ORDERCREATE_SP (
+    V_ID_CAMPANAIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_CAMPANA%TYPE,
+    V_ID_LEADIN            IN  PORTAECOSIS.TBSVC_ORDER.ID_LEAD%TYPE,
+    V_ID_USUARIOIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_USUARIO%TYPE,
+    V_ID_MEDIOIN           IN  PORTAECOSIS.TBSVC_ORDER.ID_MEDIO%TYPE,
+    V_ID_PAQUETEIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_PAQUETE%TYPE,
+    V_NOMBRE_CAMPANAIN     IN  PORTAECOSIS.TBSVC_ORDER.NOMBRE_CAMPANA%TYPE,
+    V_FECHA_INICIOIN       IN  PORTAECOSIS.TBSVC_ORDER.FECHA_INICIO%TYPE,
+    V_FECHA_FININ          IN  PORTAECOSIS.TBSVC_ORDER.FECHA_FIN%TYPE,
+    V_PRESUPUESTOIN        IN  PORTAECOSIS.TBSVC_ORDER.PRESUPUESTO%TYPE,
+    V_TOTAL_A_PAGARIN      IN  PORTAECOSIS.TBSVC_ORDER.TOTAL_A_PAGAR%TYPE,
+    V_MONEDAIN             IN  PORTAECOSIS.TBSVC_ORDER.MONEDA%TYPE,
+    V_OBSERVACIONESIN      IN  PORTAECOSIS.TBSVC_ORDER.OBSERVACIONES%TYPE,
+    V_CREADO_PORIN        IN  PORTAECOSIS.TBSVC_ORDER.CREADO_POR%TYPE,
+    V_ORDER_DETAIL_JSONIN  IN  CLOB,
+    V_TRANSACTION_JSONIN   IN  CLOB,
+    C_TMP_OUT              OUT CLOB,
+    V_RES_PROC             OUT NUMBER,
+    V_MSG_PROC             OUT VARCHAR2
+) AS
+    V_ID_ORDENIN         PORTAECOSIS.TBSVC_ORDER.ID_ORDEN%TYPE;
+    V_ID_DETALLE_ORDEN   PORTAECOSIS.TBSVC_ORDERDETAIL.ID_DETALLE_ORDEN%TYPE;
+    V_ES_NUEVA           BOOLEAN := FALSE;
+    V_ESTADO_PREVIO_TRX  VARCHAR2(50);
+BEGIN
+    V_RES_PROC := 1;
+    V_MSG_PROC := 'OK';
+
+    BEGIN
+        SELECT O.ID_ORDEN
+          INTO V_ID_ORDENIN
+          FROM PORTAECOSIS.TBSVC_ORDER O
+         WHERE O.ID_CAMPANA = V_ID_CAMPANAIN;
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            V_ID_ORDENIN := NULL;
+    END;
+
+    IF V_ID_ORDENIN IS NULL THEN
+        V_ES_NUEVA := TRUE;
+
+        IF V_ID_LEADIN IS NULL OR V_ID_USUARIOIN IS NULL OR V_ID_MEDIOIN IS NULL
+           OR V_ID_PAQUETEIN IS NULL OR V_NOMBRE_CAMPANAIN IS NULL
+           OR V_FECHA_INICIOIN IS NULL OR V_FECHA_FININ IS NULL
+           OR V_PRESUPUESTOIN IS NULL OR V_MONEDAIN IS NULL THEN
+            V_RES_PROC := 0;
+            V_MSG_PROC := 'ID_LEAD, ID_USUARIO, ID_MEDIO, ID_PAQUETE, NOMBRE_CAMPANA, FECHA_INICIO, FECHA_FIN, PRESUPUESTO y MONEDA son obligatorios para crear una orden nueva';
+            RETURN;
+        END IF;
+
+        INSERT INTO PORTAECOSIS.TBSVC_ORDER (
+            ID_ORDEN, NUMERO_ORDEN, ID_CAMPANA, ID_LEAD, ID_USUARIO, ID_MEDIO, ID_PAQUETE,
+            NOMBRE_CAMPANA, ESTADO_ORDEN, FECHA_INICIO, FECHA_FIN, PRESUPUESTO, TOTAL_A_PAGAR,
+            MONEDA, OBSERVACIONES, CREADO_POR, FECHA_CREACION, ESTADO
+        ) VALUES (
+            NULL,
+            'TEMP',
+            V_ID_CAMPANAIN,
+            V_ID_LEADIN,
+            V_ID_USUARIOIN,
+            V_ID_MEDIOIN,
+            V_ID_PAQUETEIN,
+            COALESCE(NULLIF(V_NOMBRE_CAMPANAIN, ''), 'NA'),
+            'PENDIENTE',
+            V_FECHA_INICIOIN,
+            V_FECHA_FININ,
+            COALESCE(V_PRESUPUESTOIN, 0),
+            COALESCE(V_TOTAL_A_PAGARIN, 0),
+            COALESCE(NULLIF(V_MONEDAIN, ''), 'COP'),
+            COALESCE(NULLIF(V_OBSERVACIONESIN, ''), 'NA'),
+            V_CREADO_PORIN,
+            SYSDATE,
+            1
+        )
+        RETURNING ID_ORDEN INTO V_ID_ORDENIN;
+
+        UPDATE PORTAECOSIS.TBSVC_ORDER
+           SET NUMERO_ORDEN = 'ORD-' || LPAD(TO_CHAR(V_ID_ORDENIN), 6, '0')
+         WHERE ID_ORDEN = V_ID_ORDENIN;
+    END IF;
+
+    IF V_ORDER_DETAIL_JSONIN IS NOT NULL AND DBMS_LOB.GETLENGTH(V_ORDER_DETAIL_JSONIN) > 0 THEN
+        FOR REC IN (
+            SELECT ID_PRODUCTO, NUMERO_SPLIT, TOTAL_SPLITS, DATOS_FORMULARIO, DETALLE_ESTADO,
+                   URL_VIDEO, NOMBRE_ARCHIVO_VIDEO, URL_AUDIO, NOMBRE_ARCHIVO_AUDIO,
+                   URL_LOGO, NOMBRE_ARCHIVO_LOGO, URL_BANNER, NOMBRE_ARCHIVO_BANNER,
+                   URLS_OTRAS_IMAGENES, NOMBRES_OTRAS_IMAGENES
+              FROM JSON_TABLE(
+                     V_ORDER_DETAIL_JSONIN, '$[*]'
+                     COLUMNS (
+                       ID_PRODUCTO             NUMBER          PATH '$.ID_PRODUCTO',
+                       NUMERO_SPLIT            NUMBER          PATH '$.NUMERO_SPLIT',
+                       TOTAL_SPLITS            NUMBER          PATH '$.TOTAL_SPLITS',
+                       DATOS_FORMULARIO        CLOB  FORMAT JSON PATH '$.DATOS_FORMULARIO',
+                       DETALLE_ESTADO          VARCHAR2(50)    PATH '$.DETALLE_ESTADO',
+                       URL_VIDEO               VARCHAR2(500)   PATH '$.URL_VIDEO',
+                       NOMBRE_ARCHIVO_VIDEO    VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_VIDEO',
+                       URL_AUDIO               VARCHAR2(500)   PATH '$.URL_AUDIO',
+                       NOMBRE_ARCHIVO_AUDIO    VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_AUDIO',
+                       URL_LOGO                VARCHAR2(500)   PATH '$.URL_LOGO',
+                       NOMBRE_ARCHIVO_LOGO     VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_LOGO',
+                       URL_BANNER              VARCHAR2(500)   PATH '$.URL_BANNER',
+                       NOMBRE_ARCHIVO_BANNER   VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_BANNER',
+                       URLS_OTRAS_IMAGENES     CLOB  FORMAT JSON PATH '$.URLS_OTRAS_IMAGENES',
+                       NOMBRES_OTRAS_IMAGENES  CLOB  FORMAT JSON PATH '$.NOMBRES_OTRAS_IMAGENES'
+                     )
+                   )
+        ) LOOP
+            INSERT INTO PORTAECOSIS.TBSVC_ORDERDETAIL (
+                ID_DETALLE_ORDEN, ID_ORDEN, ID_PRODUCTO, NUMERO_SPLIT, TOTAL_SPLITS,
+                DATOS_FORMULARIO, DETALLE_ESTADO,
+                URL_VIDEO, NOMBRE_ARCHIVO_VIDEO, URL_AUDIO, NOMBRE_ARCHIVO_AUDIO,
+                URL_LOGO, NOMBRE_ARCHIVO_LOGO, URL_BANNER, NOMBRE_ARCHIVO_BANNER,
+                URLS_OTRAS_IMAGENES, NOMBRES_OTRAS_IMAGENES,
+                ID_VERSION, GUARDADO_POR, FECHA_CREACION
+            ) VALUES (
+                NULL, V_ID_ORDENIN, REC.ID_PRODUCTO, COALESCE(REC.NUMERO_SPLIT, 1),
+                COALESCE(REC.TOTAL_SPLITS, 1),
+                REC.DATOS_FORMULARIO, COALESCE(NULLIF(REC.DETALLE_ESTADO, ''), 'PENDIENTE'),
+                REC.URL_VIDEO, REC.NOMBRE_ARCHIVO_VIDEO, REC.URL_AUDIO, REC.NOMBRE_ARCHIVO_AUDIO,
+                REC.URL_LOGO, REC.NOMBRE_ARCHIVO_LOGO, REC.URL_BANNER, REC.NOMBRE_ARCHIVO_BANNER,
+                REC.URLS_OTRAS_IMAGENES, REC.NOMBRES_OTRAS_IMAGENES,
+                NVL((SELECT MAX(D.ID_VERSION) FROM PORTAECOSIS.TBSVC_ORDERDETAIL D
+                      WHERE D.ID_ORDEN = V_ID_ORDENIN AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                        AND D.NUMERO_SPLIT = COALESCE(REC.NUMERO_SPLIT, 1)), 0) + 1,
+                V_CREADO_PORIN, SYSDATE
+            )
+            RETURNING ID_DETALLE_ORDEN INTO V_ID_DETALLE_ORDEN;
+        END LOOP;
+    END IF;
+
+    IF V_TRANSACTION_JSONIN IS NOT NULL THEN
+
+        IF V_ES_NUEVA THEN
+            V_ESTADO_PREVIO_TRX := NULL;
+        ELSE
+            V_ESTADO_PREVIO_TRX := 'PENDIENTE';
+        END IF;
+
+        INSERT INTO PORTAECOSIS.TBSVC_ORDERTRANSACTION (
+            ID_TRANSACCION, ID_ORDEN, ID_DETALLE_ORDEN, FECHA_TRANSACCION, TIPO_TRANSACCION,
+            ESTADO_PREVIO, NUEVO_ESTADO, ASIGNADO_POR, ROL_USUARIO, DESCRIPCION_CAMBIO,
+            RAZON_RECHAZO, MODULO_ORIGEN, DIRECCION_IP, OBSERVACIONES, METADATOS
+        ) VALUES (
+            NULL, V_ID_ORDENIN, V_ID_DETALLE_ORDEN, SYSTIMESTAMP,
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.TIPO_TRANSACCION'),
+            V_ESTADO_PREVIO_TRX,
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.NUEVO_ESTADO'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.ASIGNADO_POR'),
+            COALESCE(NULLIF(JSON_VALUE(V_TRANSACTION_JSONIN, '$.ROL_USUARIO'), ''), 'NA'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.DESCRIPCION_CAMBIO'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.RAZON_RECHAZO'),
+            COALESCE(NULLIF(JSON_VALUE(V_TRANSACTION_JSONIN, '$.MODULO_ORIGEN'), ''), 'MSSvcOrdMngOrderECM'),
+            COALESCE(NULLIF(JSON_VALUE(V_TRANSACTION_JSONIN, '$.DIRECCION_IP'), ''), 'NA'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.OBSERVACIONES'),
+            JSON_QUERY(V_TRANSACTION_JSONIN, '$.METADATOS')
+        );
+    END IF;
+
+    COMMIT;
+
+    SELECT JSON_OBJECT(
+             'ORDER' VALUE JSON_OBJECT(
+               'ID_ORDEN'     VALUE O.ID_ORDEN,
+               'NUMERO_ORDEN' VALUE O.NUMERO_ORDEN,
+               'ESTADO_ORDEN' VALUE O.ESTADO_ORDEN
+               RETURNING CLOB)
+             RETURNING CLOB)
+      INTO C_TMP_OUT
+      FROM PORTAECOSIS.TBSVC_ORDER O
+     WHERE O.ID_ORDEN = V_ID_ORDENIN;
+
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        V_RES_PROC := 0;
+        V_MSG_PROC := 'NO EXISTE EL REGISTRO';
+    WHEN OTHERS THEN
+        V_RES_PROC := 0;
+        V_MSG_PROC := REPLACE(SUBSTR(SQLERRM, 1, 1000), '"', '\"');
+END PRCSVC_ORDERCREATE_SP;
+
+-------------------------------------------------------------------------------
+
+/*
+Nombre: Procedimiento almacenado PRCSVC_OrderUpdate
+Objetivo: Actualizacion parcial de ordenes de servicio publicitario
+          (PATCH /serviceOrder/{id}). TBSVC_ORDER se actualiza con COALESCE;
+          TBSVC_ORDERDETAIL es de solo append (ver reglas de negocio en el
+          encabezado de este archivo); TBSVC_ORDERTRANSACTION siempre INSERT.
+Realizado Por: SQDM
+Fecha: 10/07/2026
+*/
+PROCEDURE PRCSVC_ORDERUPDATE_SP (
+    V_ID_ORDENIN           IN  PORTAECOSIS.TBSVC_ORDER.ID_ORDEN%TYPE,
+    V_ID_LEADIN            IN  PORTAECOSIS.TBSVC_ORDER.ID_LEAD%TYPE DEFAULT NULL,
+    V_ID_USUARIOIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_USUARIO%TYPE DEFAULT NULL,
+    V_ID_MEDIOIN           IN  PORTAECOSIS.TBSVC_ORDER.ID_MEDIO%TYPE DEFAULT NULL,
+    V_ID_PAQUETEIN         IN  PORTAECOSIS.TBSVC_ORDER.ID_PAQUETE%TYPE DEFAULT NULL,
+    V_NOMBRE_CAMPANAIN     IN  PORTAECOSIS.TBSVC_ORDER.NOMBRE_CAMPANA%TYPE DEFAULT NULL,
+    V_ESTADO_ORDENIN       IN  PORTAECOSIS.TBSVC_ORDER.ESTADO_ORDEN%TYPE DEFAULT NULL,
+    V_FECHA_INICIOIN       IN  PORTAECOSIS.TBSVC_ORDER.FECHA_INICIO%TYPE DEFAULT NULL,
+    V_FECHA_FININ          IN  PORTAECOSIS.TBSVC_ORDER.FECHA_FIN%TYPE DEFAULT NULL,
+    V_PRESUPUESTOIN        IN  PORTAECOSIS.TBSVC_ORDER.PRESUPUESTO%TYPE DEFAULT NULL,
+    V_TOTAL_A_PAGARIN      IN  PORTAECOSIS.TBSVC_ORDER.TOTAL_A_PAGAR%TYPE DEFAULT NULL,
+    V_MONEDAIN             IN  PORTAECOSIS.TBSVC_ORDER.MONEDA%TYPE DEFAULT NULL,
+    V_RAZON_RECHAZOIN      IN  PORTAECOSIS.TBSVC_ORDER.RAZON_RECHAZO%TYPE DEFAULT NULL,
+    V_OBSERVACIONESIN      IN  PORTAECOSIS.TBSVC_ORDER.OBSERVACIONES%TYPE DEFAULT NULL,
+    V_ACTUALIZADO_PORIN        IN  PORTAECOSIS.TBSVC_ORDER.ACTUALIZADO_POR%TYPE,
+    V_ORDER_DETAIL_JSONIN  IN  CLOB DEFAULT NULL,
+    V_TRANSACTION_JSONIN   IN  CLOB,
+    V_ESTADOIN             IN  PORTAECOSIS.TBSVC_ORDER.ESTADO%TYPE DEFAULT NULL,
+    C_TMP_OUT              OUT CLOB,
+    V_RES_PROC             OUT NUMBER,
+    V_MSG_PROC             OUT VARCHAR2
+) AS
+    V_EXISTE            NUMBER;
+    V_ID_DETALLE_ORDEN  PORTAECOSIS.TBSVC_ORDERDETAIL.ID_DETALLE_ORDEN%TYPE;
+BEGIN
+    V_RES_PROC := 1;
+    V_MSG_PROC := 'OK';
+
+    SELECT COUNT(*)
+      INTO V_EXISTE
+      FROM PORTAECOSIS.TBSVC_ORDER
+     WHERE ID_ORDEN = V_ID_ORDENIN;
+
+    IF V_EXISTE = 0 THEN
+        V_RES_PROC := 0;
+        V_MSG_PROC := 'NO EXISTE EL REGISTRO';
+        RETURN;
+    END IF;
+
+    UPDATE PORTAECOSIS.TBSVC_ORDER
+       SET ID_LEAD              = COALESCE(V_ID_LEADIN, ID_LEAD),
+           ID_USUARIO           = COALESCE(V_ID_USUARIOIN, ID_USUARIO),
+           ID_MEDIO             = COALESCE(NULLIF(V_ID_MEDIOIN, ''), ID_MEDIO),
+           ID_PAQUETE           = COALESCE(V_ID_PAQUETEIN, ID_PAQUETE),
+           NOMBRE_CAMPANA       = COALESCE(NULLIF(V_NOMBRE_CAMPANAIN, ''), NOMBRE_CAMPANA),
+           ESTADO_ORDEN         = COALESCE(NULLIF(V_ESTADO_ORDENIN, ''), ESTADO_ORDEN),
+           FECHA_INICIO         = COALESCE(V_FECHA_INICIOIN, FECHA_INICIO),
+           FECHA_FIN            = COALESCE(V_FECHA_FININ, FECHA_FIN),
+           PRESUPUESTO          = COALESCE(V_PRESUPUESTOIN, PRESUPUESTO),
+           TOTAL_A_PAGAR        = COALESCE(V_TOTAL_A_PAGARIN, TOTAL_A_PAGAR),
+           MONEDA               = COALESCE(NULLIF(V_MONEDAIN, ''), MONEDA),
+           RAZON_RECHAZO        = COALESCE(NULLIF(V_RAZON_RECHAZOIN, ''), RAZON_RECHAZO),
+           OBSERVACIONES        = COALESCE(NULLIF(V_OBSERVACIONESIN, ''), OBSERVACIONES),
+           ACTUALIZADO_POR      = V_ACTUALIZADO_PORIN,
+           FECHA_ACTUALIZACION  = SYSTIMESTAMP,
+           APROBADO_POR         = CASE WHEN V_ESTADO_ORDENIN = 'APROBADO' THEN V_ACTUALIZADO_PORIN ELSE APROBADO_POR END,
+           FECHA_APROBACION     = CASE WHEN V_ESTADO_ORDENIN = 'APROBADO' THEN SYSTIMESTAMP ELSE FECHA_APROBACION END,
+           ESTADO               = COALESCE(V_ESTADOIN, ESTADO),
+           INACTIVADO_POR       = CASE WHEN V_ESTADOIN = 0 THEN V_ACTUALIZADO_PORIN ELSE INACTIVADO_POR END,
+           FECHA_INACTIVACION   = CASE WHEN V_ESTADOIN = 0 THEN SYSTIMESTAMP ELSE FECHA_INACTIVACION END
+     WHERE ID_ORDEN = V_ID_ORDENIN;
+
+    IF V_ORDER_DETAIL_JSONIN IS NOT NULL AND DBMS_LOB.GETLENGTH(V_ORDER_DETAIL_JSONIN) > 0 THEN
+        FOR REC IN (
+            SELECT ID_PRODUCTO, NUMERO_SPLIT, TOTAL_SPLITS, DATOS_FORMULARIO, DETALLE_ESTADO,
+                   URL_VIDEO, NOMBRE_ARCHIVO_VIDEO, URL_AUDIO, NOMBRE_ARCHIVO_AUDIO,
+                   URL_LOGO, NOMBRE_ARCHIVO_LOGO, URL_BANNER, NOMBRE_ARCHIVO_BANNER,
+                   URLS_OTRAS_IMAGENES, NOMBRES_OTRAS_IMAGENES
+              FROM JSON_TABLE(
+                     V_ORDER_DETAIL_JSONIN, '$[*]'
+                     COLUMNS (
+                       ID_PRODUCTO             NUMBER          PATH '$.ID_PRODUCTO',
+                       NUMERO_SPLIT            NUMBER          PATH '$.NUMERO_SPLIT',
+                       TOTAL_SPLITS            NUMBER          PATH '$.TOTAL_SPLITS',
+                       DATOS_FORMULARIO        CLOB  FORMAT JSON PATH '$.DATOS_FORMULARIO',
+                       DETALLE_ESTADO          VARCHAR2(50)    PATH '$.DETALLE_ESTADO',
+                       URL_VIDEO               VARCHAR2(500)   PATH '$.URL_VIDEO',
+                       NOMBRE_ARCHIVO_VIDEO    VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_VIDEO',
+                       URL_AUDIO               VARCHAR2(500)   PATH '$.URL_AUDIO',
+                       NOMBRE_ARCHIVO_AUDIO    VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_AUDIO',
+                       URL_LOGO                VARCHAR2(500)   PATH '$.URL_LOGO',
+                       NOMBRE_ARCHIVO_LOGO     VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_LOGO',
+                       URL_BANNER              VARCHAR2(500)   PATH '$.URL_BANNER',
+                       NOMBRE_ARCHIVO_BANNER   VARCHAR2(255)   PATH '$.NOMBRE_ARCHIVO_BANNER',
+                       URLS_OTRAS_IMAGENES     CLOB  FORMAT JSON PATH '$.URLS_OTRAS_IMAGENES',
+                       NOMBRES_OTRAS_IMAGENES  CLOB  FORMAT JSON PATH '$.NOMBRES_OTRAS_IMAGENES'
+                     )
+                   )
+        ) LOOP
+            DECLARE
+                V_TRAE_CONTENIDO  BOOLEAN;
+                V_SPLIT           PORTAECOSIS.TBSVC_ORDERDETAIL.NUMERO_SPLIT%TYPE := COALESCE(REC.NUMERO_SPLIT, 1);
+            BEGIN
+                V_TRAE_CONTENIDO :=
+                    REC.URL_VIDEO IS NOT NULL OR REC.URL_AUDIO IS NOT NULL OR
+                    REC.URL_LOGO IS NOT NULL OR REC.URL_BANNER IS NOT NULL OR
+                    REC.DATOS_FORMULARIO IS NOT NULL OR
+                    REC.URLS_OTRAS_IMAGENES IS NOT NULL;
+
+                IF V_TRAE_CONTENIDO OR REC.DETALLE_ESTADO IS NULL
+                   OR UPPER(REC.DETALLE_ESTADO) = 'PENDIENTE' THEN
+
+                    INSERT INTO PORTAECOSIS.TBSVC_ORDERDETAIL (
+                        ID_DETALLE_ORDEN, ID_ORDEN, ID_PRODUCTO, NUMERO_SPLIT, TOTAL_SPLITS,
+                        DATOS_FORMULARIO, DETALLE_ESTADO,
+                        URL_VIDEO, NOMBRE_ARCHIVO_VIDEO, URL_AUDIO, NOMBRE_ARCHIVO_AUDIO,
+                        URL_LOGO, NOMBRE_ARCHIVO_LOGO, URL_BANNER, NOMBRE_ARCHIVO_BANNER,
+                        URLS_OTRAS_IMAGENES, NOMBRES_OTRAS_IMAGENES,
+                        ID_VERSION, GUARDADO_POR, FECHA_CREACION
+                    ) VALUES (
+                        NULL, V_ID_ORDENIN, REC.ID_PRODUCTO, V_SPLIT, COALESCE(REC.TOTAL_SPLITS, 1),
+                        REC.DATOS_FORMULARIO, 'PENDIENTE',
+                        REC.URL_VIDEO, REC.NOMBRE_ARCHIVO_VIDEO, REC.URL_AUDIO, REC.NOMBRE_ARCHIVO_AUDIO,
+                        REC.URL_LOGO, REC.NOMBRE_ARCHIVO_LOGO, REC.URL_BANNER, REC.NOMBRE_ARCHIVO_BANNER,
+                        REC.URLS_OTRAS_IMAGENES, REC.NOMBRES_OTRAS_IMAGENES,
+                        NVL((SELECT MAX(D.ID_VERSION) FROM PORTAECOSIS.TBSVC_ORDERDETAIL D
+                              WHERE D.ID_ORDEN = V_ID_ORDENIN AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                                AND D.NUMERO_SPLIT = V_SPLIT), 0) + 1,
+                        V_ACTUALIZADO_PORIN, SYSDATE
+                    )
+                    RETURNING ID_DETALLE_ORDEN INTO V_ID_DETALLE_ORDEN;
+
+                ELSIF UPPER(REC.DETALLE_ESTADO) = 'EN_REVISION' THEN
+
+                    UPDATE PORTAECOSIS.TBSVC_ORDERDETAIL D
+                       SET D.DETALLE_ESTADO = 'EN_REVISION',
+                           D.FECHA_ACTUALIZACION = SYSTIMESTAMP
+                     WHERE D.ID_ORDEN = V_ID_ORDENIN
+                       AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                       AND D.ID_VERSION = (
+                             SELECT MAX(D2.ID_VERSION)
+                               FROM PORTAECOSIS.TBSVC_ORDERDETAIL D2
+                              WHERE D2.ID_ORDEN = D.ID_ORDEN
+                                AND D2.ID_PRODUCTO = D.ID_PRODUCTO
+                                AND D2.NUMERO_SPLIT = D.NUMERO_SPLIT
+                           );
+
+                    DELETE FROM PORTAECOSIS.TBSVC_ORDERDETAIL D
+                     WHERE D.ID_ORDEN = V_ID_ORDENIN
+                       AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                       AND D.DETALLE_ESTADO = 'PENDIENTE';
+
+                    SELECT MAX(D.ID_DETALLE_ORDEN)
+                      INTO V_ID_DETALLE_ORDEN
+                      FROM PORTAECOSIS.TBSVC_ORDERDETAIL D
+                     WHERE D.ID_ORDEN = V_ID_ORDENIN
+                       AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                       AND D.DETALLE_ESTADO = 'EN_REVISION';
+
+                ELSIF UPPER(REC.DETALLE_ESTADO) IN ('APROBADO', 'RECHAZADO') THEN
+
+                    UPDATE PORTAECOSIS.TBSVC_ORDERDETAIL D
+                       SET D.DETALLE_ESTADO = UPPER(REC.DETALLE_ESTADO),
+                           D.RAZON_RECHAZO  = CASE WHEN UPPER(REC.DETALLE_ESTADO) = 'RECHAZADO'
+                                                    THEN NULLIF(V_RAZON_RECHAZOIN, '') ELSE D.RAZON_RECHAZO END,
+                           D.FECHA_ACTUALIZACION = SYSTIMESTAMP
+                     WHERE D.ID_ORDEN = V_ID_ORDENIN
+                       AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                       AND D.DETALLE_ESTADO = 'EN_REVISION';
+
+                    SELECT MAX(D.ID_DETALLE_ORDEN)
+                      INTO V_ID_DETALLE_ORDEN
+                      FROM PORTAECOSIS.TBSVC_ORDERDETAIL D
+                     WHERE D.ID_ORDEN = V_ID_ORDENIN
+                       AND D.ID_PRODUCTO = REC.ID_PRODUCTO
+                       AND D.DETALLE_ESTADO = UPPER(REC.DETALLE_ESTADO);
+                END IF;
+            END;
+        END LOOP;
+    END IF;
+
+    -- 3) Bitacora de transaccion (siempre INSERT, a nivel de orden completa)
+    IF V_TRANSACTION_JSONIN IS NOT NULL THEN
+        INSERT INTO PORTAECOSIS.TBSVC_ORDERTRANSACTION (
+            ID_TRANSACCION, ID_ORDEN, ID_DETALLE_ORDEN, FECHA_TRANSACCION, TIPO_TRANSACCION,
+            ESTADO_PREVIO, NUEVO_ESTADO, ASIGNADO_POR, ROL_USUARIO, DESCRIPCION_CAMBIO,
+            RAZON_RECHAZO, MODULO_ORIGEN, DIRECCION_IP, OBSERVACIONES, METADATOS
+        ) VALUES (
+            NULL, V_ID_ORDENIN, V_ID_DETALLE_ORDEN, SYSTIMESTAMP,
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.TIPO_TRANSACCION'),
+            (SELECT ESTADO_ORDEN FROM PORTAECOSIS.TBSVC_ORDER WHERE ID_ORDEN = V_ID_ORDENIN),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.NUEVO_ESTADO'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.ASIGNADO_POR'),
+            COALESCE(NULLIF(JSON_VALUE(V_TRANSACTION_JSONIN, '$.ROL_USUARIO'), ''), 'NA'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.DESCRIPCION_CAMBIO'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.RAZON_RECHAZO'),
+            COALESCE(NULLIF(JSON_VALUE(V_TRANSACTION_JSONIN, '$.MODULO_ORIGEN'), ''), 'MSSvcOrdMngOrderECM'),
+            COALESCE(NULLIF(JSON_VALUE(V_TRANSACTION_JSONIN, '$.DIRECCION_IP'), ''), 'NA'),
+            JSON_VALUE(V_TRANSACTION_JSONIN, '$.OBSERVACIONES'),
+            JSON_QUERY(V_TRANSACTION_JSONIN, '$.METADATOS')
+        );
+    END IF;
+
+    COMMIT;
+
+    -- 4) Respuesta
+    SELECT JSON_OBJECT(
+             'ORDER' VALUE JSON_OBJECT(
+               'ID_ORDEN'     VALUE O.ID_ORDEN,
+               'ESTADO_ORDEN' VALUE O.ESTADO_ORDEN
+               RETURNING CLOB)
+             RETURNING CLOB)
+      INTO C_TMP_OUT
+      FROM PORTAECOSIS.TBSVC_ORDER O
+     WHERE O.ID_ORDEN = V_ID_ORDENIN;
+
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        V_RES_PROC := 0;
+        V_MSG_PROC := 'NO EXISTE EL REGISTRO';
+    WHEN OTHERS THEN
+        V_RES_PROC := 0;
+        V_MSG_PROC := REPLACE(SUBSTR(SQLERRM, 1, 1000), '"', '\"');
+END PRCSVC_ORDERUPDATE_SP;
